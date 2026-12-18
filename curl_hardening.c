@@ -285,8 +285,17 @@ static void curl_hardening_disarm(zend_object *obj)
 static zend_string *curl_hardening_uri(const struct curl_sockaddr *address)
 {
 	const char *scheme;
+	/* Some libcurl builds pass the flags they create their sockets with along
+	 * with the type, e.g. SOCK_STREAM | SOCK_CLOEXEC on FreeBSD. */
+	int socktype = address->socktype;
+#ifdef SOCK_CLOEXEC
+	socktype &= ~SOCK_CLOEXEC;
+#endif
+#ifdef SOCK_NONBLOCK
+	socktype &= ~SOCK_NONBLOCK;
+#endif
 
-	switch (address->socktype) {
+	switch (socktype) {
 		case SOCK_STREAM:
 			scheme = "tcp";
 			break;
@@ -332,7 +341,7 @@ static zend_string *curl_hardening_uri(const struct curl_sockaddr *address)
 			size_t offset = offsetof(struct sockaddr_un, sun_path);
 			size_t len = address->addrlen > offset ? address->addrlen - offset : 0;
 
-			if (address->socktype != SOCK_STREAM) {
+			if (socktype != SOCK_STREAM) {
 				zend_throw_error(NULL, "CURLOPT_OPENSOCKETFUNCTION cannot describe a UNIX datagram socket");
 				return NULL;
 			}
