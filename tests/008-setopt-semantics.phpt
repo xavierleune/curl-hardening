@@ -3,8 +3,13 @@ CURLOPT_OPENSOCKETFUNCTION: curl_setopt() and curl_setopt_array() edge cases beh
 --EXTENSIONS--
 curl
 curl_hardening
+--SKIPIF--
+<?php
+require __DIR__ . '/skipif_uri.inc';
+?>
 --FILE--
 <?php
+require __DIR__ . '/uri.inc';
 function refused(CurlHandle $ch): bool {
     curl_exec($ch);
     return curl_errno($ch) === CURLE_COULDNT_CONNECT;

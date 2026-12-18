@@ -3,8 +3,13 @@ CURLOPT_OPENSOCKETFUNCTION: allowing, refusing, and what the callback receives
 --EXTENSIONS--
 curl
 curl_hardening
+--SKIPIF--
+<?php
+require __DIR__ . '/skipif_uri.inc';
+?>
 --FILE--
 <?php
+require __DIR__ . '/uri.inc';
 var_dump(CURLOPT_OPENSOCKETFUNCTION);
 
 /* A listening socket that never answers: an allowed attempt connects and then
@@ -23,8 +28,8 @@ function handle(int $port): CurlHandle {
 echo "\nWhat the callback receives\n";
 $ch = handle($port);
 var_dump(curl_setopt($ch, CURLOPT_OPENSOCKETFUNCTION,
-    function (CurlHandle $handle, string $address, int $p) use (&$ch, $port): bool {
-        var_dump($handle === $ch, $address, $p === $port);
+    function (CurlHandle $handle, Uri\Rfc3986\Uri $uri) use (&$ch, $port): bool {
+        var_dump($handle === $ch, $uri->getScheme(), $uri->getHost(), $uri->getPort() === $port);
         return true;
     }));
 curl_exec($ch);
@@ -78,7 +83,7 @@ final class Policy {
     public function install(CurlHandle $ch): void {
         curl_setopt($ch, CURLOPT_OPENSOCKETFUNCTION, [$this, 'decide']);
     }
-    private function decide(CurlHandle $handle, string $address, int $port): bool {
+    private function decide(CurlHandle $handle, Uri\Rfc3986\Uri $uri): bool {
         echo "private method called\n";
         return false;
     }
@@ -96,6 +101,7 @@ int(20163)
 What the callback receives
 bool(true)
 bool(true)
+string(3) "tcp"
 string(9) "127.0.0.1"
 bool(true)
 bool(true)

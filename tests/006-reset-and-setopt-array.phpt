@@ -3,8 +3,13 @@ CURLOPT_OPENSOCKETFUNCTION: curl_reset() and curl_setopt_array()
 --EXTENSIONS--
 curl
 curl_hardening
+--SKIPIF--
+<?php
+require __DIR__ . '/skipif_uri.inc';
+?>
 --FILE--
 <?php
+require __DIR__ . '/uri.inc';
 $server = stream_socket_server('tcp://127.0.0.1:0');
 $port = (int) explode(':', stream_socket_get_name($server, false))[1];
 $url = "http://127.0.0.1:{$port}/";

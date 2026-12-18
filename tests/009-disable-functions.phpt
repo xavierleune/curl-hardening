@@ -5,8 +5,13 @@ curl
 curl_hardening
 --INI--
 disable_functions=curl_reset,curl_setopt_array,curl_close
+--SKIPIF--
+<?php
+require __DIR__ . '/skipif_uri.inc';
+?>
 --FILE--
 <?php
+require __DIR__ . '/uri.inc';
 /* disable_functions frees the functions it removes after the polyfill hooked
  * them: shutting down must not write into them. */
 var_dump(function_exists('curl_reset'));

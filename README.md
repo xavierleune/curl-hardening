@@ -9,16 +9,18 @@ resolution and before `connect()`. Its main use is SSRF filtering.
 
 ```php
 curl_setopt($ch, CURLOPT_OPENSOCKETFUNCTION,
-    function (CurlHandle $handle, string $address, int $port): bool {
-        // Only publicly routable addresses.
-        return filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) !== false;
+    function (CurlHandle $handle, Uri\Rfc3986\Uri $uri): bool {
+        // Only publicly routable addresses. An IPv6 host is in brackets.
+        $ip = trim($uri->getHost() ?? '', '[]');
+
+        return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) !== false;
     });
 ```
 
 `FILTER_FLAG_GLOBAL_RANGE` follows the IANA special-purpose address registries.
 For a deny list maintained for outgoing requests, use the one of Symfony's
 [`NoPrivateNetworkHttpClient`](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpClient/NoPrivateNetworkHttpClient.php),
-[`IpUtils::PRIVATE_SUBNETS`](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/IpUtils.php#L19),
+[`IpUtils::PRIVATE_SUBNETS`](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/IpUtils.php#L30),
 which also refuses the NAT64 prefixes (`64:ff9b::/96` and `64:ff9b:1::/48`):
 `FILTER_FLAG_GLOBAL_RANGE` accepts them, while an address such as
 `64:ff9b::a9fe:a9fe` reaches 169.254.169.254 through a NAT64 gateway:
@@ -26,13 +28,29 @@ which also refuses the NAT64 prefixes (`64:ff9b::/96` and `64:ff9b:1::/48`):
 ```php
 use Symfony\Component\HttpFoundation\IpUtils;
 
-return filter_var($address, FILTER_VALIDATE_IP) !== false
-    && !IpUtils::checkIp($address, IpUtils::PRIVATE_SUBNETS);
+return filter_var($ip, FILTER_VALIDATE_IP) !== false
+    && !IpUtils::checkIp($ip, IpUtils::PRIVATE_SUBNETS);
 ```
 
-- **`$address`**: a literal IP address, or the path of a UNIX socket.
-  `filter_var()` with `FILTER_VALIDATE_IP` tells them apart, and rejects a path.
-- **`$port`**: 0 for a UNIX socket, as `CURLINFO_PRIMARY_PORT` reports.
+- **`$uri`**: the endpoint libcurl is about to connect to.
+
+  | Socket | URI | Reading it |
+  |---|---|---|
+  | TCP, IPv4 | `tcp://127.0.0.1:80` | `getHost()` is `127.0.0.1`, `getPort()` is `80` |
+  | TCP, IPv6 | `tcp://[::1]:80` | `getHost()` is `[::1]`, with the brackets of the URI syntax |
+  | QUIC (HTTP/3) | `udp://127.0.0.1:443` | the scheme is the socket type |
+  | UNIX socket | `unix:/run/docker.sock` | `getHost()` and `getPort()` are `null` |
+  | Abstract UNIX socket | `unix:%00name` | the leading NUL byte is `%00` |
+
+  A UNIX socket has no host, whatever its path looks like. Its path is
+  percent-encoded except for unreserved characters and `/`:
+  `rawurldecode($uri->getRawPath())` gives the original bytes back. A path
+  starting with two slashes has its second slash encoded (`unix:/%2Ftmp/s`),
+  and an abstract name, which is opaque, has all of them encoded. A path with
+  a `.` or `..` segment is refused with an `Error`, without calling the callback, as
+  `Uri\Rfc3986\Uri` removes dot segments when it normalizes. The zone of a
+  link-local IPv6 address is not reported. Read the host with `getHost()`:
+  `toString()` and `toRawString()` write an IPv6 address in full.
 - **Return `true`** to allow the connection, **`false`** to refuse it
   (`CURLE_COULDNT_CONNECT`). Any other value raises a `TypeError`, and an
   exception propagates out of `curl_exec()`; both refuse the connection.
@@ -86,6 +104,12 @@ make test
 ```
 
 Requires PHP 8.3 or later, `ext/curl` and libcurl ≥ 7.61. POSIX only for now.
+
+`Uri\Rfc3986\Uri` is native as of PHP 8.5. On PHP 8.3 and 8.4, a userland
+implementation of the class must be loaded or autoloadable; `curl_setopt()`
+throws an `Error` otherwise, or when that class cannot be instantiated, rather than install a filter that could only
+refuse everything. A minimal, read-only implementation is being proposed to
+`symfony/polyfill-php85`.
 
 ## License
 

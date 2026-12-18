@@ -3,8 +3,13 @@ CURLOPT_OPENSOCKETFUNCTION: memory stays flat in long-running processes
 --EXTENSIONS--
 curl
 curl_hardening
+--SKIPIF--
+<?php
+require __DIR__ . '/skipif_uri.inc';
+?>
 --FILE--
 <?php
+require __DIR__ . '/uri.inc';
 /* In a worker whose whole life is a single request, what the extension keeps
  * for a handle must go as soon as nothing uses it any more -- not at request
  * shutdown. */

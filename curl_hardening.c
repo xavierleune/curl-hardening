@@ -11,7 +11,10 @@
  * Polyfill of CURLOPT_OPENSOCKETFUNCTION as proposed for ext/curl in PHP 8.7:
  *
  *     curl_setopt($ch, CURLOPT_OPENSOCKETFUNCTION,
- *         function (CurlHandle $handle, string $address, int $port): bool { ... });
+ *         function (CurlHandle $handle, Uri\Rfc3986\Uri $uri): bool { ... });
+ *
+ * Uri\Rfc3986\Uri is native as of PHP 8.5. Before that, a userland
+ * implementation of the class has to be loaded or autoloadable.
  *
  * ext/curl does not know about the option, so the extension intercepts the
  * ext/curl functions and handlers that need to (see "Interception of ext/curl")
@@ -25,6 +28,7 @@
 
 #include "php.h"
 #include "Zend/zend_exceptions.h"
+#include "Zend/zend_smart_str.h"
 #include "ext/standard/info.h"
 #include "ext/standard/php_net.h"
 #include "ext/curl/php_curl.h"
@@ -272,90 +276,233 @@ static void curl_hardening_disarm(zend_object *obj)
 /* }}} */
 
 /* {{{ Describing the endpoint */
-#if defined(AF_UNIX) && !defined(PHP_WIN32)
-/* The path of a UNIX domain socket, as libcurl built it. A Linux abstract
- * socket name starts with a NUL byte, which is kept: it is part of the name. */
-static zend_string *curl_hardening_unix_path(const struct curl_sockaddr *address)
+/* Describes the endpoint libcurl is about to connect to as a URI:
+ *   tcp://127.0.0.1:80   udp://[::1]:443   unix:/run/docker.sock
+ * The scheme is the socket type, so that a QUIC connection is told apart from a
+ * TCP one. Throws an Error and returns NULL for whatever cannot be described,
+ * which is then refused without calling the callback. Kept identical to
+ * ext/curl's. */
+static zend_string *curl_hardening_uri(const struct curl_sockaddr *address)
 {
-	const struct sockaddr_un *sa_un = (const struct sockaddr_un *) &address->addr;
-	size_t offset = offsetof(struct sockaddr_un, sun_path);
-	size_t len = address->addrlen > offset ? address->addrlen - offset : 0;
+	const char *scheme;
 
-	if (len > sizeof(sa_un->sun_path)) {
-		len = sizeof(sa_un->sun_path);
+	switch (address->socktype) {
+		case SOCK_STREAM:
+			scheme = "tcp";
+			break;
+		case SOCK_DGRAM:
+			scheme = "udp";
+			break;
+		default:
+			zend_throw_error(NULL, "CURLOPT_OPENSOCKETFUNCTION cannot describe a socket of type %d", address->socktype);
+			return NULL;
 	}
-	if (len > 0 && sa_un->sun_path[0] != '\0') {
-		/* A pathname: libcurl may count the terminating NUL in addrlen. */
-		len = zend_strnlen(sa_un->sun_path, len);
-	}
 
-	return zend_string_init(sa_un->sun_path, len, 0);
-}
-#endif
-
-/* Fills the $address and $port arguments. Returns false for anything
- * that cannot be described, which is then refused without calling the callback. */
-static bool curl_hardening_describe(zval *args, const struct curl_sockaddr *address)
-{
 	switch (address->family) {
-		case AF_INET:
-			ZVAL_LONG(&args[1], ntohs(((const struct sockaddr_in *) &address->addr)->sin_port));
-			break;
+		case AF_INET: {
+			zend_string *ip = php_inet_ntop(&address->addr);
+			if (UNEXPECTED(ip == NULL)) {
+				zend_throw_error(NULL, "CURLOPT_OPENSOCKETFUNCTION cannot describe the address of the socket");
+				return NULL;
+			}
+			zend_string *uri = zend_strpprintf(0, "%s://%s:%d", scheme, ZSTR_VAL(ip),
+				ntohs(((const struct sockaddr_in *) &address->addr)->sin_port));
+			zend_string_release_ex(ip, false);
+			return uri;
+		}
 #ifdef AF_INET6
-		case AF_INET6:
-			ZVAL_LONG(&args[1], ntohs(((const struct sockaddr_in6 *) &address->addr)->sin6_port));
-			break;
+		case AF_INET6: {
+			/* php_inet_ntop() drops the zone identifier, which
+			 * Uri\Rfc3986\Uri does not accept in a host. */
+			zend_string *ip = php_inet_ntop(&address->addr);
+			if (UNEXPECTED(ip == NULL)) {
+				zend_throw_error(NULL, "CURLOPT_OPENSOCKETFUNCTION cannot describe the address of the socket");
+				return NULL;
+			}
+			zend_string *uri = zend_strpprintf(0, "%s://[%s]:%d", scheme, ZSTR_VAL(ip),
+				ntohs(((const struct sockaddr_in6 *) &address->addr)->sin6_port));
+			zend_string_release_ex(ip, false);
+			return uri;
+		}
 #endif
 #if defined(AF_UNIX) && !defined(PHP_WIN32)
-		case AF_UNIX:
-			/* A path has no port: 0, as CURLINFO_PRIMARY_PORT reports. */
-			ZVAL_LONG(&args[1], 0);
-			break;
+		case AF_UNIX: {
+			/* CURLOPT_UNIX_SOCKET_PATH or CURLOPT_ABSTRACT_UNIX_SOCKET. */
+			const struct sockaddr_un *sa_un = (const struct sockaddr_un *) &address->addr;
+			size_t offset = offsetof(struct sockaddr_un, sun_path);
+			size_t len = address->addrlen > offset ? address->addrlen - offset : 0;
+
+			if (address->socktype != SOCK_STREAM) {
+				zend_throw_error(NULL, "CURLOPT_OPENSOCKETFUNCTION cannot describe a UNIX datagram socket");
+				return NULL;
+			}
+			if (len > sizeof(sa_un->sun_path)) {
+				len = sizeof(sa_un->sun_path);
+			}
+			bool is_abstract = len > 0 && sa_un->sun_path[0] == '\0';
+			if (!is_abstract) {
+				/* A pathname: libcurl may count the terminating NUL in addrlen. */
+				len = zend_strnlen(sa_un->sun_path, len);
+
+				/* Uri\Rfc3986\Uri removes dot segments in getPath(), toString()
+				 * and equals(), which is not how a path is resolved: with a
+				 * symbolic link, "link/../s" is not "s". Such a path cannot be
+				 * described faithfully. */
+				for (size_t start = 0, i = 0; i <= len; i++) {
+					if (i == len || sa_un->sun_path[i] == '/') {
+						size_t segment_len = i - start;
+						if ((segment_len == 1 && sa_un->sun_path[start] == '.')
+								|| (segment_len == 2 && sa_un->sun_path[start] == '.' && sa_un->sun_path[start + 1] == '.')) {
+							zend_throw_error(NULL, "CURLOPT_OPENSOCKETFUNCTION cannot describe a UNIX socket path with a \".\" or \"..\" segment");
+							return NULL;
+						}
+						start = i + 1;
+					}
+				}
+			}
+
+			/* The path is percent-encoded, slashes excepted. A path starting
+			 * with two slashes would read as an authority ("unix://host/path"),
+			 * so its second slash is encoded. A Linux abstract socket name is
+			 * not a path but opaque bytes: its leading NUL byte becomes %00,
+			 * and its slashes are encoded, so that it is a single segment
+			 * which no normalization can alter. */
+			static const char hex[] = "0123456789ABCDEF";
+			smart_str uri = {0};
+			smart_str_appendl(&uri, "unix:", sizeof("unix:") - 1);
+			for (size_t i = 0; i < len; i++) {
+				unsigned char c = (unsigned char) sa_un->sun_path[i];
+				if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+						|| (c == '/' && !is_abstract && !(i == 1 && sa_un->sun_path[0] == '/'))) {
+					smart_str_appendc(&uri, c);
+				} else {
+					smart_str_appendc(&uri, '%');
+					smart_str_appendc(&uri, hex[c >> 4]);
+					smart_str_appendc(&uri, hex[c & 0xf]);
+				}
+			}
+			return smart_str_extract(&uri);
+		}
 #endif
 		default:
-			return false;
+			zend_throw_error(NULL, "CURLOPT_OPENSOCKETFUNCTION cannot describe a socket of address family %d", address->family);
+			return NULL;
+	}
+}
+
+#define CURL_HARDENING_URI_CLASS "Uri\\Rfc3986\\Uri"
+
+/* Uri\Rfc3986\Uri: native as of PHP 8.5, a userland class before, which is
+ * autoloaded if need be. NULL when there is none. */
+static zend_class_entry *curl_hardening_uri_class(void)
+{
+	zend_string *name = zend_string_init(ZEND_STRL(CURL_HARDENING_URI_CLASS), 0);
+	zend_class_entry *ce = zend_lookup_class(name);
+	zend_string_release_ex(name, 0);
+
+	return ce;
+}
+
+/* Whether `new Uri\Rfc3986\Uri($uri)` is possible from anywhere. */
+static bool curl_hardening_uri_class_is_instantiable(const zend_class_entry *ce)
+{
+	return !(ce->ce_flags & (ZEND_ACC_INTERFACE | ZEND_ACC_TRAIT | ZEND_ACC_ENUM | ZEND_ACC_EXPLICIT_ABSTRACT_CLASS | ZEND_ACC_IMPLICIT_ABSTRACT_CLASS))
+		&& ce->constructor != NULL
+		&& (ce->constructor->common.fn_flags & ZEND_ACC_PUBLIC);
+}
+
+/* new Uri\Rfc3986\Uri($uri). Returns false, with dst undefined, when the
+ * class is missing or its constructor threw. */
+static bool curl_hardening_new_uri(zval *dst, zend_string *uri)
+{
+	zval arg;
+
+	ZVAL_UNDEF(dst);
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		return false;
 	}
 
-#if defined(AF_UNIX) && !defined(PHP_WIN32)
-	if (address->family == AF_UNIX) {
-		ZVAL_STR(&args[0], curl_hardening_unix_path(address));
-	} else
-#endif
-	{
-		zend_string *ip = php_inet_ntop(&address->addr);
-		if (ip == NULL) {
-			return false;
-		}
-		ZVAL_STR(&args[0], ip);
+	zend_class_entry *ce = curl_hardening_uri_class();
+	if (UNEXPECTED(ce == NULL || EG(exception) != NULL || !curl_hardening_uri_class_is_instantiable(ce))) {
+		return false;
+	}
+	if (UNEXPECTED(object_init_ex(dst, ce) != SUCCESS)) {
+		ZVAL_UNDEF(dst);
+		return false;
 	}
 
+	ZVAL_STR(&arg, uri);
+	zend_call_known_instance_method_with_1_params(ce->constructor, Z_OBJ_P(dst), NULL, &arg);
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		/* As for `new`: no destructor for an object that was not constructed. */
+		zend_object_store_ctor_failed(Z_OBJ_P(dst));
+		zval_ptr_dtor(dst);
+		ZVAL_UNDEF(dst);
+		return false;
+	}
 	return true;
 }
 /* }}} */
 
 /* {{{ The CURLOPT_OPENSOCKETFUNCTION trampoline */
+/* What libcurl documents as the default behaviour of the hook. Where socket()
+ * supports SOCK_NONBLOCK, libcurl only makes a socket non-blocking if it came
+ * from the callback, which it checks after the call: if the callback removed
+ * the option, the socket would stay blocking and ignore the connect timeout. */
+static curl_socket_t curl_hardening_socket(const struct curl_sockaddr *address)
+{
+	curl_socket_t fd = socket(address->family, address->socktype, address->protocol);
+
+	if (fd != CURL_SOCKET_BAD && php_set_sock_blocking(fd, false) != SUCCESS) {
+		closesocket(fd);
+		fd = CURL_SOCKET_BAD;
+	}
+
+	return fd;
+}
+
 static curl_socket_t curl_hardening_opensocket(void *clientp, curlsocktype purpose,
 		struct curl_sockaddr *address)
 {
 	curl_hardening_handle *hh = curl_hardening_handle_find_id((zend_ulong) (uintptr_t) clientp);
 	curl_hardening_state *state = hh != NULL ? hh->state : NULL;
 
+	/* A refused address makes libcurl move on to the next one, within the same
+	 * curl_exec() call. Nothing is opened once an exception is pending. An
+	 * unknown id is a handle that is gone (see curl_hardening_arm()). */
+	if (UNEXPECTED(hh == NULL || EG(exception) != NULL)) {
+		return CURL_SOCKET_BAD;
+	}
+
+	/* The callback removed itself and then threw: the trampoline was kept to
+	 * refuse the remaining addresses, see below. The exception has been handled
+	 * since, so libcurl's own socket creation is restored, as the removal asked
+	 * for. This socket is created the way an accepted one is. */
+	if (UNEXPECTED(state == NULL)) {
+		curl_hardening_disarm(hh->object);
+		return curl_hardening_socket(address);
+	}
+
 	/* Whatever cannot be described to the callback is refused without calling
 	 * it: a policy must never be bypassed by an endpoint it was not shown.
 	 * CURLSOCKTYPE_IPCXN is the only purpose libcurl currently uses; a future
-	 * one may well not designate a destination at all. An unknown id is a
-	 * handle that is gone (see curl_hardening_arm()). */
-	if (UNEXPECTED(state == NULL || purpose != CURLSOCKTYPE_IPCXN)) {
+	 * one may well not designate a destination at all, so it is reported rather
+	 * than silently refused. */
+	if (UNEXPECTED(purpose != CURLSOCKTYPE_IPCXN)) {
+		zend_throw_error(NULL, "CURLOPT_OPENSOCKETFUNCTION does not support the socket purpose %d requested by libcurl", (int) purpose);
 		return CURL_SOCKET_BAD;
 	}
 
-	zval args[3], retval;
+	zval args[2], retval;
 
-	if (!curl_hardening_describe(&args[1], address)) {
+	zend_string *uri = curl_hardening_uri(address);
+	if (UNEXPECTED(uri == NULL)) {
 		return CURL_SOCKET_BAD;
 	}
 
-	/* The callback may replace or remove itself: keep this state alive. The
+	/* The callback may replace or remove itself, and before PHP 8.5 so may the
+	 * constructor of Uri\Rfc3986\Uri, which is userland code: keep this state
+	 * alive, and flag the handle as in a callback, before either runs. The
 	 * handle is kept alive by the reference passed to the callback, and so is
 	 * hh, which is only freed with its object. */
 	curl_hardening_state_acquire(state);
@@ -365,29 +512,39 @@ static curl_socket_t curl_hardening_opensocket(void *clientp, curlsocktype purpo
 
 	bool was_in_callback = hh->in_callback;
 	hh->in_callback = true;
-	zend_call_known_fcc(&state->fcc, &retval, /* param_count */ 3, args, /* named_params */ NULL);
+
+	/* The URI is valid by construction. Should the class be gone or reject it
+	 * nonetheless, the connection is refused and any exception propagates. */
+	bool constructed = curl_hardening_new_uri(&args[1], uri);
+	zend_string_release_ex(uri, 0);
+	if (EXPECTED(constructed)) {
+		zend_call_known_fcc(&state->fcc, &retval, /* param_count */ 2, args, /* named_params */ NULL);
+	}
 	hh->in_callback = was_in_callback;
 
 	curl_socket_t fd = CURL_SOCKET_BAD;
 
-	/* retval is undefined when the callback threw: the connection is refused
-	 * and the exception propagates out of curl_exec(). */
+	/* retval is undefined when the callback threw, and must not be trusted when
+	 * an exception is pending: either way the connection is refused and the
+	 * exception propagates out of curl_exec(). */
 	if (!Z_ISUNDEF(retval)) {
-		if (Z_TYPE(retval) == IS_TRUE) {
-			/* What libcurl documents as the default behaviour of the hook. */
-			fd = socket(address->family, address->socktype, address->protocol);
-			/* Where socket() supports SOCK_NONBLOCK, libcurl only makes a socket
-			 * non-blocking if it came from this callback, which it checks after
-			 * the call: if the callback removed the option, the socket would
-			 * stay blocking and ignore the connect timeout. */
-			if (fd != CURL_SOCKET_BAD && php_set_sock_blocking(fd, false) != SUCCESS) {
-				closesocket(fd);
-				fd = CURL_SOCKET_BAD;
-			}
+		if (UNEXPECTED(EG(exception) != NULL)) {
+			/* Refused. */
+		} else if (Z_TYPE(retval) == IS_TRUE) {
+			fd = curl_hardening_socket(address);
 		} else if (Z_TYPE(retval) != IS_FALSE) {
 			zend_type_error("The CURLOPT_OPENSOCKETFUNCTION callback must return a bool");
 		}
 		zval_ptr_dtor(&retval);
+	}
+
+	/* A callback that removed itself before throwing has restored libcurl's own
+	 * socket creation, which would open the next address unvetted before the
+	 * exception surfaces. Keep the trampoline registered: it refuses for as
+	 * long as the exception is pending, and unregisters itself afterwards. hh
+	 * is still alive, see above. */
+	if (UNEXPECTED(EG(exception) != NULL) && hh->state == NULL) {
+		curl_hardening_arm(hh);
 	}
 
 	zval_ptr_dtor(&args[0]);
@@ -416,17 +573,11 @@ static bool curl_hardening_set_callback(zend_object *obj, zval *value, bool is_a
 		return false;
 	}
 
-	curl_hardening_handle *hh = curl_hardening_handle_get(obj);
-	curl_hardening_state *previous = hh->state;
+	zend_fcall_info_cache fcc = empty_fcall_info_cache;
+	char *error = NULL;
 	bool ok = true;
 
-	hh->state = NULL;
-	curl_hardening_disarm(obj);
-
 	if (Z_TYPE_P(value) != IS_NULL) {
-		zend_fcall_info_cache fcc;
-		char *error = NULL;
-
 		if (!zend_is_callable_ex(value, /* object */ NULL, /* check_flags */ 0, /* callable_name */ NULL, &fcc, &error)) {
 			if (!EG(exception)) {
 				zend_argument_type_error(2 + !is_array_config,
@@ -434,17 +585,52 @@ static bool curl_hardening_set_callback(zend_object *obj, zval *value, bool is_a
 			}
 			ok = false;
 		} else {
-			curl_hardening_state *state = emalloc(sizeof(curl_hardening_state));
-			state->fcc = fcc;
-			state->refcount = 1;
-			zend_fcc_addref(&state->fcc);
-			hh->state = state;
-			curl_hardening_arm(hh);
-		}
+			/* The callback could not be given its argument, and every
+			 * connection would be refused. Reported whatever exception is
+			 * already pending, which becomes the previous one, and before
+			 * anything changes: this is not something ext/curl would do to
+			 * the option. */
+			zend_object *pending = EG(exception);
+			zend_class_entry *ce = curl_hardening_uri_class();
+			const char *problem = NULL;
 
+			if (ce == NULL) {
+				/* Unless the autoloader threw: that is the error to report. */
+				problem = EG(exception) == pending
+					? "which is native as of PHP 8.5: load a polyfill of it on earlier versions" : "";
+			} else if (!curl_hardening_uri_class_is_instantiable(ce)) {
+				problem = "with a public constructor: the one that is loaded cannot be instantiated";
+			}
+			if (problem != NULL) {
+				if (*problem != '\0') {
+					zend_throw_error(NULL,
+						"CURLOPT_OPENSOCKETFUNCTION requires the " CURL_HARDENING_URI_CLASS " class, %s", problem);
+				}
+				zend_release_fcall_info_cache(&fcc);
+				if (error != NULL) {
+					efree(error);
+				}
+				return false;
+			}
+		}
 		if (error != NULL) {
 			efree(error);
 		}
+	}
+
+	curl_hardening_handle *hh = curl_hardening_handle_get(obj);
+	curl_hardening_state *previous = hh->state;
+
+	hh->state = NULL;
+	curl_hardening_disarm(obj);
+
+	if (ok && Z_TYPE_P(value) != IS_NULL) {
+		curl_hardening_state *state = emalloc(sizeof(curl_hardening_state));
+		state->fcc = fcc;
+		state->refcount = 1;
+		zend_fcc_addref(&state->fcc);
+		hh->state = state;
+		curl_hardening_arm(hh);
 	}
 
 	/* Last, once the table and libcurl agree: releasing a callback may free

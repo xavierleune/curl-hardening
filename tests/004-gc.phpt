@@ -3,8 +3,13 @@ CURLOPT_OPENSOCKETFUNCTION: a callback capturing its own handle is collectable
 --EXTENSIONS--
 curl
 curl_hardening
+--SKIPIF--
+<?php
+require __DIR__ . '/skipif_uri.inc';
+?>
 --FILE--
 <?php
+require __DIR__ . '/uri.inc';
 /* The handle holds the callback through the extension, the callback holds the
  * handle through `use`: only the cycle collector can reclaim that, and only if
  * the extension reports the edge it adds. */

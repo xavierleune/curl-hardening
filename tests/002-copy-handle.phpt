@@ -3,8 +3,13 @@ CURLOPT_OPENSOCKETFUNCTION: curl_copy_handle() and clone
 --EXTENSIONS--
 curl
 curl_hardening
+--SKIPIF--
+<?php
+require __DIR__ . '/skipif_uri.inc';
+?>
 --FILE--
 <?php
+require __DIR__ . '/uri.inc';
 /* A copy keeps the callback it was copied with, whatever happens to the source
  * afterwards, and the callback receives the copy -- not the source. */
 $server = stream_socket_server('tcp://127.0.0.1:0');

@@ -8,8 +8,13 @@ session
 session.save_handler=files
 session.use_cookies=0
 session.use_strict_mode=0
+--SKIPIF--
+<?php
+require __DIR__ . '/skipif_uri.inc';
+?>
 --FILE--
 <?php
+require __DIR__ . '/uri.inc';
 /* ext/session writes the session from its own RSHUTDOWN, which may run after
  * the polyfill's: a write handler doing a transfer must still find its callback,
  * and curl_reset() and curl_setopt() must still work on its handle. */
